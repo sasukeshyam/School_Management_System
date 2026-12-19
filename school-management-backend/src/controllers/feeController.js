@@ -1,4 +1,5 @@
 const feeService = require('../services/feeService');
+const { loadPermissions } = require('../middlewares/authMiddleware');
 const { sendSuccess, sendError, sendPaginated } = require('../utils/response');
 const { Student } = require('../models/Student');
 
@@ -58,7 +59,10 @@ const bulkAssign = async (req, res, next) => {
     const { fee_master_id, student_ids } = req.body;
     if (!fee_master_id) return sendError(res, 'fee_master_id is required', 400);
     const result = await feeService.bulkAssign(fee_master_id, req.schoolId, req.user._id, student_ids);
-    sendSuccess(res, result, `Fees assigned to ${result.assigned} students`);
+    const parts = [`${result.assigned} student${result.assigned === 1 ? '' : 's'} assigned`];
+    if (result.updated) parts.push(`${result.updated} updated`);
+    if (result.skipped) parts.push(`${result.skipped} already had it`);
+    sendSuccess(res, result, parts.join(', '));
   } catch(e){next(e)}
 };
 
@@ -275,7 +279,57 @@ const getTodaySummary = async (req, res, next) => {
   try { sendSuccess(res, await feeService.getTodaySummary(req.schoolId)); } catch (e) { next(e); }
 };
 
+// POST /fees/receipts — collect several fee heads for one student on ONE receipt
+const collectMulti = async (req, res, next) => {
+  try {
+    const { student_id, lines, amount, mode, payment_method, transaction_id, note } = req.body || {};
+    if (!student_id) return sendError(res, 'student_id is required', 400);
+    // mode 'auto': one amount, spread over the student's open fees (oldest due first);
+    // otherwise the clerk sends the exact fee lines
+    const auto = mode === 'auto';
+    if (auto && (amount === undefined || amount === null || amount === '')) return sendError(res, 'amount is required', 400);
+    const r = await feeService.collectReceipt({
+      studentId: student_id,
+      lines: auto ? undefined : lines,
+      lump: auto ? { amount } : undefined,
+      payment: { payment_method, transaction_id, note },
+      schoolId: req.schoolId,
+      collectedBy: req.user._id,
+    });
+    sendSuccess(res, { receipt: r.receipt, totals: r.totals }, `Receipt ${r.receipt_no} saved`, 201);
+  } catch (e) { next(e); }
+};
+
+// GET /fees/receipts/:id — staff: any receipt of the school; student: only their own
+const getReceipt = async (req, res, next) => {
+  try {
+    const perms = await loadPermissions(req.user._id, req.schoolId);
+    const staff = ['fees.collect', 'super_admin', 'super_admin_bypass'].some((p) => perms.includes(p));
+    sendSuccess(res, await feeService.getReceipt(req.params.id, req.schoolId, { staff, userId: req.user._id }));
+  } catch (e) { next(e); }
+};
+
+// GET /fees/find-students?search=&class_setup_id= — pick a student at the counter
+const findStudents = async (req, res, next) => {
+  try { sendSuccess(res, await feeService.searchFeeStudents(req.schoolId, req.query)); } catch (e) { next(e); }
+};
+
+// GET /fees/dues/:studentId — a student's total pending and the fees under it
+const studentDues = async (req, res, next) => {
+  try { sendSuccess(res, await feeService.getStudentDues(req.params.studentId, req.schoolId)); } catch (e) { next(e); }
+};
+
+// POST /fees/receipts/:id/printed — counts a print (staff: any receipt; student: only their own)
+const receiptPrinted = async (req, res, next) => {
+  try {
+    const perms = await loadPermissions(req.user._id, req.schoolId);
+    const staff = ['fees.collect', 'super_admin', 'super_admin_bypass'].some((p) => perms.includes(p));
+    sendSuccess(res, await feeService.markReceiptPrinted(req.params.id, req.schoolId, { staff, userId: req.user._id }));
+  } catch (e) { next(e); }
+};
+
 module.exports = {
+  collectMulti, getReceipt, findStudents, studentDues, receiptPrinted,
   getCollectionReport, getTodaySummary,
   getGroups, createGroup, updateGroup, deleteGroup,
   getTypes,  createType,  updateType,  deleteType,

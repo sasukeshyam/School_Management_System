@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   CheckCircle2, XCircle, Clock, Eye, User,
-  Users, BookOpen, Phone, Mail, Calendar, ChevronRight
+  Users, BookOpen, Phone, Mail, Calendar, ChevronRight, Printer
 } from 'lucide-react'
 import api from '@/api/axios'
 import { PageHeader } from '@/components/shared/PageHeader'
@@ -10,6 +10,7 @@ import { DataTable } from '@/components/shared/DataTable'
 import { Button } from '@/components/ui/Button'
 import { Card, CardContent, CardHeader, CardTitle, Badge, Avatar, Input, Label } from '@/components/ui/index.jsx'
 import { Modal } from '@/components/ui/Modal'
+import { AdmissionFormModal } from '@/components/admissions/AdmissionFormModal'
 import { toast } from '@/hooks/useToast'
 import { fDate, fDateTime } from '@/utils/format'
 import { cn } from '@/utils/cn'
@@ -152,11 +153,13 @@ const AdmissionDetail = ({ admission, onApprove, onReject, approving, rejecting 
 // ─── Main Page ────────────────────────────────────────────────────────────────
 export const AdmissionsPage = () => {
   const qc  = useQueryClient()
-  const [page,     setPage]     = useState(1)
-  const [search,   setSearch]   = useState('')
-  const [status,   setStatus]   = useState('')
-  const [viewing,  setViewing]  = useState(null)
-  const [selected, setSelected] = useState([])
+  const [page,     setPage]    = useState(1)
+  const [search,   setSearch]  = useState('')
+  const [status,   setStatus]  = useState('')
+  const [viewing,  setViewing] = useState(null)
+  const [selected, setSelected] = useState([])  // selected admission IDs
+  const [approvingId, setApprovingId] = useState(null)
+  const [formView, setFormView] = useState(null) // null = closed; { application: null } = blank form; { application: row } = filled form
 
   const { data, isLoading } = useQuery({
     queryKey: ['admissions', page, search, status],
@@ -168,20 +171,21 @@ export const AdmissionsPage = () => {
   const pagination = data?.pagination  || {}
 
   const approveMutation = useMutation({
-    mutationFn: (id) => api.put(`/admissions/${id}/approve`),
+    mutationFn: (id) => { setApprovingId(id); return api.put(`/admissions/${id}/approve`) },
     onSuccess: (res) => {
       toast.success(res.data.message || 'Admission approved!')
-      qc.invalidateQueries(['admissions'])
+      qc.invalidateQueries({ queryKey: ['admissions'] })
       setViewing(null)
     },
     onError: (e) => toast.error(e.response?.data?.message || 'Failed to approve'),
+    onSettled: () => setApprovingId(null),
   })
 
   const rejectMutation = useMutation({
     mutationFn: ({ id, reason }) => api.put(`/admissions/${id}/reject`, { reason }),
     onSuccess: () => {
       toast.success('Admission rejected')
-      qc.invalidateQueries(['admissions'])
+      qc.invalidateQueries({ queryKey: ['admissions'] })
       setViewing(null)
     },
     onError: (e) => toast.error(e.response?.data?.message || 'Failed to reject'),
@@ -194,7 +198,7 @@ export const AdmissionsPage = () => {
       toast.success(`${approved.length} student(s) approved${failed.length ? `, ${failed.length} failed` : ''}`)
       if (failed.length) failed.forEach(f => toast.error(f.reason))
       setSelected([])
-      qc.invalidateQueries(['admissions'])
+      qc.invalidateQueries({ queryKey: ['admissions'] })
     },
     onError: (e) => toast.error(e.response?.data?.message || 'Bulk approve failed'),
   })
@@ -246,11 +250,15 @@ export const AdmissionsPage = () => {
         <Button size="sm" variant="ghost" onClick={() => setViewing(r)}>
           <Eye className="h-3.5 w-3.5" /> View
         </Button>
+        <Button size="sm" variant="ghost" title="Print admission form" onClick={() => setFormView({ application: r })}>
+          <Printer className="h-3.5 w-3.5" />
+        </Button>
         {r.status === 'pending' && (
           <>
             <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700 text-xs"
               onClick={() => approveMutation.mutate(r._id)}
-              loading={approveMutation.isPending}>
+              loading={approvingId === r._id}
+              disabled={approveMutation.isPending}>
               Approve
             </Button>
             <Button size="sm" variant="outline" className="text-red-500 border-red-300 text-xs"
@@ -270,10 +278,15 @@ export const AdmissionsPage = () => {
         description="Review and manage student admission applications"
         breadcrumbs={[{ label: 'People' }, { label: 'Admissions' }]}
         action={
-          <a href="/apply" target="_blank"
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => setFormView({ application: null })}>
+              <Printer className="h-4 w-4" /> Print blank form
+            </Button>
+            <a href="/apply" target="_blank"
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-primary text-primary text-sm font-medium hover:bg-primary/5 transition-colors">
             View Apply Page <ChevronRight className="h-4 w-4" />
           </a>
+          </div>
         }
       />
 
@@ -309,7 +322,7 @@ export const AdmissionsPage = () => {
         </select>
       </div>
 
-        {/* Bulk action bar */}
+      {/* Bulk action bar */}
       {pendingList.length > 0 && (
         <div className="flex items-center justify-between gap-3 p-3 mb-4 rounded-xl border border-border bg-card flex-wrap">
           <p className="text-sm text-muted-foreground">
@@ -369,6 +382,8 @@ export const AdmissionsPage = () => {
           />
         )}
       </Modal>
+
+      <AdmissionFormModal open={!!formView} application={formView?.application || null} onClose={() => setFormView(null)} />
     </div>
   )
 }

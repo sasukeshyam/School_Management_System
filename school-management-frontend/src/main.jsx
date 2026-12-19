@@ -3,14 +3,13 @@ import ReactDOM from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import App from './App'
 import './index.css'
-// for test
-console.log('DEPLOY TEST 12345')
 
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       staleTime:          1000 * 60 * 5,
-      retry:              1,
+      // never retry client errors (400-499, including 429): retrying only makes a rate limit worse
+      retry: (failureCount, error) => !(error?.response?.status >= 400 && error?.response?.status < 500) && failureCount < 1,
       refetchOnWindowFocus: false,
     },
   },

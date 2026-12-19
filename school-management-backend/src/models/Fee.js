@@ -55,6 +55,7 @@ const feeAssignSchema = new mongoose.Schema({
   previous_assign_id:  { type: S, ref: 'FeeAssign', default: null }, // which assign this carry came from
   label:               { type: String, trim: true }, // e.g. "July Installment", "Q1 Fee"
   invoice_no:          { type: String, trim: true },
+  last_payment_at:     { type: Date },
 });
 
 feeAssignSchema.index({ fee_master_id: 1, student_id: 1, label: 1 });
@@ -83,6 +84,7 @@ const feeCollectSchema = new mongoose.Schema({
   gateway_order_id: { type: String, trim: true },
   // full = cleared in one payment, partial = balance left, final = cleared the rest after earlier instalments
   payment_type:   { type: String, enum: ['full', 'partial', 'final'] },
+  receipt_id:     { type: S, ref: 'FeeReceipt', index: true }, // the receipt this payment belongs to
 });
 feeCollectSchema.index({ school_id: 1, paid_date: -1 });
 feeCollectSchema.plugin(auditPlugin);
@@ -127,4 +129,56 @@ const transactionSchema = new mongoose.Schema({
 transactionSchema.plugin(auditPlugin);
 const Transaction = mongoose.model('Transaction', transactionSchema);
 
-module.exports = { FeeGroup, FeeType, FeeMaster, FeeAssign, FeeCollect, Transaction };
+// ─── FeeCounter — gap-free receipt numbers: one sequence per school per financial year ──
+const feeCounterSchema = new mongoose.Schema({
+  _id: { type: String },
+  seq: { type: Number, default: 0 },
+}, { versionKey: false });
+const FeeCounter = mongoose.model('FeeCounter', feeCounterSchema);
+
+// ─── FeeReceipt — one receipt can settle several fee lines for one student ────
+const feeReceiptSchema = new mongoose.Schema({
+  school_id:  { type: S, ref: 'School',  required: true, index: true },
+  receipt_no: { type: String, required: true },
+  fy_label:   { type: String, required: true },
+  seq:        { type: Number, required: true },
+  student_id: { type: S, ref: 'Student', required: true, index: true },
+  // shown on the printed receipt, frozen at the time of payment
+  student: {
+    name:         { type: String, trim: true },
+    admission_no: { type: String, trim: true },
+    roll_number:  { type: String, trim: true },
+    class_name:   { type: String, trim: true },
+    section_name: { type: String, trim: true },
+    session_name: { type: String, trim: true },
+  },
+  lines: [{
+    _id:           false,
+    fee_assign_id: { type: S, ref: 'FeeAssign', required: true },
+    fee_collect_id:{ type: S, ref: 'FeeCollect' },
+    head:          { type: String, required: true, trim: true },
+    up_to_month:   { type: String, trim: true },
+    due_date:      { type: Date },   // lets the printed receipt group older dues into "Previous Due"
+    note:          { type: String, trim: true },
+    payable:       { type: Number, required: true, min: 0 }, // balance on this head before the payment
+    paid:          { type: Number, required: true, min: 0 }, // received now
+  }],
+  total_payable:  { type: Number, required: true, min: 0 },  // sum of line.payable
+  total_paid:     { type: Number, required: true, min: 0 },  // sum of line.paid
+  total_due:      { type: Number, required: true, min: 0 },  // total_payable - total_paid
+  dues_before:    { type: Number, min: 0 },                  // everything the student owed before this payment
+  dues_after:     { type: Number, min: 0 },                  // everything the student still owes after it
+  payment_method: { type: String, enum: PAYMENT_METHOD, default: 'cash' },
+  transaction_id: { type: String, trim: true },
+  note:           { type: String, trim: true },
+  paid_date:      { type: Date, default: Date.now },
+  collected_by:   { type: S, ref: 'User' },
+  print_count:    { type: Number, default: 0 },
+  last_printed_at:{ type: Date },
+});
+feeReceiptSchema.index({ school_id: 1, receipt_no: 1 }, { unique: true });
+feeReceiptSchema.index({ school_id: 1, paid_date: -1 });
+feeReceiptSchema.plugin(auditPlugin);
+const FeeReceipt = mongoose.model('FeeReceipt', feeReceiptSchema);
+
+module.exports = { FeeGroup, FeeType, FeeMaster, FeeAssign, FeeCollect, FeeReceipt, FeeCounter, Transaction };

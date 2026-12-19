@@ -8,6 +8,8 @@ const hpp = require('hpp');
 const compression = require('compression');
 const cookieParser = require('cookie-parser');
 const rateLimit = require('express-rate-limit');
+const { verifyAccessToken } = require('./utils/jwt');
+const { makeClientKey } = require('./utils/rateLimitKey');
 
 const { errorHandler, notFound } = require('./middlewares/errorMiddleware');
 const logger = require('./config/logger');
@@ -56,42 +58,69 @@ const notificationRoutes  = require('./routes/notificationRoutes');
 const dashboardRoutes     = require('./routes/dashboardRoutes');
 const quizRoutes          = require('./routes/quizRoutes');
 
-
 const app = express();
 
 // ─── Security Middleware ───────────────────────────────────────────────────────
 app.use(helmet());
 app.use(cors({
-  origin: [
-    'http://localhost:3000',
-    process.env.CLIENT_URL,
-  ].filter(Boolean),
+  origin: process.env.CLIENT_URL,
   credentials: true,
 }));
 app.use(mongoSanitize());
 app.use(xssClean());
 app.use(hpp());
 
-// Rate limiting
+// ─── Rate limiting ────────────────────────────────────────────────────────────
+// Behind a proxy (Render, a Kubernetes ingress) set TRUST_PROXY=1 so req.ip is the real client.
+app.set('trust proxy', Number(process.env.TRUST_PROXY) || false);
+
+// One bucket per LOGGED-IN USER (a school office shares one IP, so per-IP limits lock everyone
+// out together). Per minute, so a burst of page loads can never lock anyone out for 15 minutes.
+const clientKey = makeClientKey(verifyAccessToken);
 const limiter = rateLimit({
-  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000,
-  max: parseInt(process.env.RATE_LIMIT_MAX) || 100,
-  message: { success: false, message: 'Too many requests, please try again later.' },
+  windowMs: 60 * 1000,
+  max: parseInt(process.env.API_RATE_LIMIT_PER_MIN) || 300,
+  keyGenerator: clientKey,
+  standardHeaders: true,   // RateLimit-Limit / RateLimit-Remaining / RateLimit-Reset on every response
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many requests, please slow down and try again in a minute.' },
 });
 app.use('/api', limiter);
 
-// Stricter limit for auth routes
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 20,
-  message: { success: false, message: 'Too many login attempts, please try again later.' },
-});
-app.use('/api/v1/auth', authLimiter);
+// The public admission form has no login, so it keeps its own per-address cap against spam.
+app.use('/api/v1/admissions/apply', rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: parseInt(process.env.APPLY_RATE_LIMIT_PER_HOUR) || 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many applications from this network, please try again later.' },
+}));
 
 // ─── General Middleware ────────────────────────────────────────────────────────
 app.use(compression());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// (placed after the body is parsed, so the account email is available to the key)
+// Sign-in: strict per account and address (stops password guessing) plus a wider cap per address.
+// Only the credential endpoints are limited this hard; token refresh and the rest are not.
+const loginPaths = ['/api/v1/auth/login', '/api/v1/auth/master-login'];
+app.use(loginPaths, rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: parseInt(process.env.AUTH_RATE_LIMIT_MAX) || 20,
+  keyGenerator: (req) => `${req.ip}|${String(req.body?.email || '').toLowerCase()}`,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many login attempts for this account, please try again in a few minutes.' },
+}));
+app.use(loginPaths, rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: parseInt(process.env.AUTH_IP_RATE_LIMIT_MAX) || 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many login attempts from this network, please try again later.' },
+}));
+
 app.use(cookieParser());
 
 if (process.env.NODE_ENV === 'development') {
@@ -148,11 +177,9 @@ app.use(`${BASE}/events`,          eventRoutes);
 app.use(`${BASE}/notifications`,   notificationRoutes);
 app.use(`${BASE}/dashboard`,       dashboardRoutes);
 app.use(`${BASE}/quizzes`,         quizRoutes);
-app.use(`${BASE}/admissions`,      admissionRoutes);
 
 // ─── Error Handling ───────────────────────────────────────────────────────────
 app.use(notFound);
 app.use(errorHandler);
 
 module.exports = app;
-

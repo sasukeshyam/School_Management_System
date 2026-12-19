@@ -6,6 +6,7 @@ import {
   RefreshCw
 } from 'lucide-react'
 import { feesAPI } from '@/api'
+import { ReceiptModal } from '@/components/fees/ReceiptModal'
 import { Card, CardContent, CardHeader, CardTitle, Badge, Spinner } from '@/components/ui/index.jsx'
 import { Button } from '@/components/ui/Button'
 import { fCurrency, fDate, fDateTime } from '@/utils/format'
@@ -81,7 +82,7 @@ const handleRazorpayPayment = async ({ assign, amount, onSuccess, onError }) => 
 }
 
 // ─── Fee Invoice Card ─────────────────────────────────────────────────────────
-const FeeCard = ({ fee, onPaySuccess }) => {
+const FeeCard = ({ fee, onPaySuccess, onOpenReceipt }) => {
   const [expanded, setExpanded]     = useState(false)
   const [paying, setPaying]         = useState(false)
   const qc = useQueryClient()
@@ -101,18 +102,18 @@ const FeeCard = ({ fee, onPaySuccess }) => {
       amount,
       onSuccess: () => {
         setPaying(false)
-        setShowPay(false)
-        setPayAmount('')
-        qc.invalidateQueries(['student-my-fees'])
+        qc.invalidateQueries({ queryKey: ['student-my-fees'] })
         onPaySuccess?.()
       },
       onError: () => setPaying(false),
     })
   }
 
-  const downloadReceipt = async (paymentId) => {
+  const downloadReceipt = async (p) => {
+    // new receipts open in the printable viewer; older payments keep the old page
+    if (p.receipt_id && onOpenReceipt) { onOpenReceipt(p.receipt_id); return }
     try {
-      const res = await feesAPI.getReceipt(paymentId)
+      const res = await feesAPI.getReceipt(p._id)
       const w   = window.open('', '_blank')
       w.document.write(res.data)
       w.document.close()
@@ -243,7 +244,7 @@ const FeeCard = ({ fee, onPaySuccess }) => {
                 </div>
                 <div className="flex items-center gap-2">
                   <p className="text-sm font-bold text-emerald-600">{fCurrency(p.amount_paid)}</p>
-                  <button onClick={() => downloadReceipt(p._id)}
+                  <button onClick={() => downloadReceipt(p)}
                     className="p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground">
                     <Download className="h-3.5 w-3.5" />
                   </button>
@@ -261,6 +262,7 @@ const FeeCard = ({ fee, onPaySuccess }) => {
 export const FeeTab = () => {
   const [statusFilter, setStatus] = useState('')
   const [activeView,  setView]    = useState('fees') // fees | history
+  const [receiptId, setReceiptId] = useState(null)
   const qc = useQueryClient()
 
   const { data: feeResult, isLoading, refetch } = useQuery({
@@ -373,7 +375,7 @@ export const FeeTab = () => {
           ) : (
             <div className="space-y-3">
               {fees.map(fee => (
-                <FeeCard key={fee._id} fee={fee} onPaySuccess={() => refetch()} />
+                <FeeCard key={fee._id} fee={fee} onPaySuccess={() => refetch()} onOpenReceipt={setReceiptId} />
               ))}
             </div>
           )}
@@ -420,6 +422,7 @@ export const FeeTab = () => {
                           </div>
                           <button
                             onClick={async () => {
+                              if (p.receipt_id) { setReceiptId(p.receipt_id); return }
                               try {
                                 const res = await feesAPI.getReceipt(p._id)
                                 const w   = window.open('', '_blank')
@@ -441,6 +444,8 @@ export const FeeTab = () => {
           )}
         </>
       )}
+
+      <ReceiptModal receiptId={receiptId} onClose={() => setReceiptId(null)} />
     </div>
   )
 }

@@ -12,6 +12,7 @@ import { classSetupsAPI } from '@/api'
 import { DataTable } from '@/components/shared/DataTable'
 import { Card, CardContent, CardHeader, CardTitle, Input, Avatar } from '@/components/ui/index.jsx'
 import { fCurrency, fDateTime } from '@/utils/format'
+import { ReceiptModal } from '@/components/fees/ReceiptModal'
 import { cn } from '@/utils/cn'
 
 // ─── Payment method / type display ────────────────────────────────────────────
@@ -21,6 +22,7 @@ export const METHOD_CFG = {
   online:        { label: 'Online',        icon: CreditCard, fill: '#3b82f6', cls: 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400' },
   cheque:        { label: 'Cheque',        icon: FileText,   fill: '#f59e0b', cls: 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400' },
   bank_transfer: { label: 'Bank transfer', icon: Landmark,   fill: '#06b6d4', cls: 'bg-cyan-100 text-cyan-700 dark:bg-cyan-900/30 dark:text-cyan-400' },
+  card:          { label: 'Card',          icon: CreditCard, fill: '#ec4899', cls: 'bg-pink-100 text-pink-700 dark:bg-pink-900/30 dark:text-pink-400' },
 }
 const methodCfg = (m) =>
   METHOD_CFG[m] || { label: m ? String(m).replace(/_/g, ' ') : 'Other', icon: Wallet, fill: '#94a3b8', cls: 'bg-muted text-muted-foreground' }
@@ -172,6 +174,7 @@ export const CollectionReportTab = () => {
   const [searchText, setSearchText] = useState('')
   const search = useDebouncedValue(searchText)
   const [page, setPage] = useState(1)
+  const [viewReceipt, setViewReceipt] = useState(null)
 
   const rangeInvalid = !from || !to || from > to
   const params = {
@@ -224,7 +227,14 @@ export const CollectionReportTab = () => {
     { header: 'Date & time', cell: (r) => (
       <div>
         <p className="text-sm">{fDateTime(r.paid_date)}</p>
-        <code className="rounded bg-muted px-1.5 py-0.5 text-[10px]">{r.receipt_no}</code>
+        {r.receipt_id ? (
+          <button type="button" onClick={() => setViewReceipt(r.receipt_id)} title="Open / reprint this receipt"
+            className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-primary hover:underline">
+            {r.receipt_no}
+          </button>
+        ) : (
+          <code className="rounded bg-muted px-1.5 py-0.5 text-[10px]">{r.receipt_no}</code>
+        )}
       </div>
     ) },
     { header: 'Student', cell: (r) => {
@@ -444,6 +454,8 @@ export const CollectionReportTab = () => {
           />
         </CardContent>
       </Card>
+
+      <ReceiptModal receiptId={viewReceipt} onClose={() => setViewReceipt(null)} />
     </div>
   )
 }

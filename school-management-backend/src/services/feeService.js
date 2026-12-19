@@ -1,20 +1,16 @@
 const mongoose  = require('mongoose');
-const { FeeGroup, FeeType, FeeMaster, FeeAssign, FeeCollect, Transaction } = require('../models/Fee');
+const { FeeGroup, FeeType, FeeMaster, FeeAssign, FeeCollect, FeeReceipt, FeeCounter, Transaction } = require('../models/Fee');
 const { Student } = require('../models/Student');
 const { paginate } = require('../utils/pagination');
 const { v4: uuidv4 } = require('uuid');
 const User   = require('../models/User');
 const School = require('../models/School');
 const { dayString, validTimeZone, escapeRegex, eachDay, eachMonth, assertDayRange, round2 } = require('../utils/feeReportUtils');
+const { fiscalYearLabel, formatReceiptNo, planReceiptLines, monthYearLabel } = require('../utils/receiptUtils');
+const { allocateLumpSum, orderFeesForAllocation } = require('../utils/lumpSum');
+const { PAYMENT_METHOD } = require('../constants/enums');
 
 const ObjId = (id) => new mongoose.Types.ObjectId(id);
-
-// ─── Receipt number generator ─────────────────────────────────────────────────
-const genReceiptNo = async (schoolId) => {
-  const y = new Date().getFullYear();
-  const n = await FeeCollect.countDocuments({ school_id: schoolId });
-  return `RCP-${y}-${String(n + 1).padStart(5, '0')}`;
-};
 
 const genInvoiceNo = async (schoolId) => {
   const y = new Date().getFullYear();
@@ -107,63 +103,55 @@ const bulkAssign = async (feeMasterId, schoolId, createdBy, studentIds = null, o
     students = await Student.find({ school_id: schoolId, status: 'active', is_deleted: false });
   }
 
-  if (!students.length) throw Object.assign(new Error('No students found'), { statusCode: 400 });
+  if (!students.length) throw Object.assign(new Error('No active students found to assign this fee to'), { statusCode: 400 });
 
-  let created = 0;
-  let skipped = 0;
+  // EARLIER fees of the same type (never this fee itself): their unpaid balance moves into the new fee
+  const earlierMasterIds = options.carry_forward === false ? [] : await FeeMaster.find({
+    school_id: schoolId, fee_type_id: master.fee_type_id, _id: { $ne: master._id },
+  }).distinct('_id');
+
+  let created = 0;   // new fees made
+  let updated = 0;   // students who already had this fee unpaid: amount / due date refreshed
+  let skipped = 0;   // students who already have it paid (or cancelled): left alone
 
   for (const student of students) {
-    // Check for existing unpaid balance of same fee type to carry forward
+    // 1. This student already has THIS fee: never make a second one (the database forbids it too)
+    const existing = await FeeAssign.findOne({ fee_master_id: master._id, student_id: student._id, school_id: schoolId });
+    if (existing) {
+      if (OPEN_STATUSES.includes(existing.status)) {
+        await FeeAssign.findByIdAndUpdate(existing._id, {
+          amount:   options.amount || master.amount,
+          due_date: options.due_date || master.due_date,
+          label:    options.label || existing.label,
+        });
+        updated++;
+      } else {
+        skipped++;
+      }
+      continue;
+    }
+
+    // 2. Carry forward the unpaid balance of an earlier fee of the same type
     let carryForward     = 0;
     let previousAssignId = null;
-
-    if (options.carry_forward !== false) {
-      const prevAssign = await FeeAssign.findOne({
-        student_id:     student._id,
-        school_id:      schoolId,
-        status:         { $in: ['unpaid', 'partial'] },
-        fee_master_id:  { $in: await FeeMaster.find({
-          school_id:    schoolId,
-          fee_type_id:  master.fee_type_id,
-        }).distinct('_id') },
+    if (earlierMasterIds.length) {
+      const prev = await FeeAssign.findOne({
+        student_id: student._id, school_id: schoolId,
+        status: { $in: OPEN_STATUSES }, fee_master_id: { $in: earlierMasterIds },
       }).sort({ created_at: -1 });
-
-      if (prevAssign) {
-        // Calculate how much is still unpaid
+      if (prev) {
         const paidAgg = await FeeCollect.aggregate([
-          { $match: { fee_assign_id: prevAssign._id } },
+          { $match: { fee_assign_id: prev._id } },
           { $group: { _id: null, total: { $sum: '$amount_paid' } } },
         ]);
-        const paid      = paidAgg[0]?.total || 0;
-        const netAmount = prevAssign.amount - (prevAssign.discount || 0) + (prevAssign.fine || 0) + (prevAssign.carry_forward || 0);
-        carryForward    = Math.max(0, netAmount - paid);
-        if (carryForward > 0) {
-          previousAssignId = prevAssign._id;
-          // Mark previous as carried forward
-          await FeeAssign.findByIdAndUpdate(prevAssign._id, { status: 'carried_forward' });
-        }
+        const net  = (prev.amount || 0) - (prev.discount || 0) + (prev.fine || 0) + (prev.carry_forward || 0);
+        const left = round2(Math.max(0, net - (paidAgg[0]?.total || 0)));
+        if (left > 0) { carryForward = left; previousAssignId = prev._id; }
       }
     }
 
     const invoice_no = await genInvoiceNo(schoolId);
-
-    // Use findOneAndUpdate with upsert to avoid duplicate errors
-    const existing = await FeeAssign.findOne({
-      fee_master_id: feeMasterId,
-      student_id:    student._id,
-      school_id:     schoolId,
-      status:        { $in: ['unpaid', 'partial', 'overdue'] },
-    });
-
-    if (existing) {
-      // Update existing unpaid assignment with new amount
-      await FeeAssign.findByIdAndUpdate(existing._id, {
-        amount:   options.amount || master.amount,
-        due_date: options.due_date || master.due_date,
-        label:    options.label || existing.label,
-      });
-      skipped++;
-    } else {
+    try {
       await FeeAssign.create({
         fee_master_id:       feeMasterId,
         student_id:          student._id,
@@ -177,11 +165,20 @@ const bulkAssign = async (feeMasterId, schoolId, createdBy, studentIds = null, o
         invoice_no,
         created_by:          createdBy,
       });
-      created++;
+    } catch (err) {
+      if (err && err.code === 11000) { skipped++; continue; } // created meanwhile, or an old record holds the slot
+      throw err;
+    }
+    created++;
+
+    // Only now that the new fee exists does the old one stop counting on its own,
+    // so a failed create can never make a student's dues disappear
+    if (previousAssignId) {
+      await FeeAssign.updateOne({ _id: previousAssignId }, { $set: { status: 'carried_forward' } });
     }
   }
 
-  return { assigned: created, skipped };
+  return { assigned: created, updated, skipped };
 };
 
 // ─── Edit a single fee assignment ────────────────────────────────────────────
@@ -372,61 +369,313 @@ const getAssignments = async (schoolId, query) => {
   };
 };
 
-// ─── Collect fee payment ──────────────────────────────────────────────────────
-const collectFee = async (feeAssignId, paymentData, schoolId, collectedBy) => {
-  const assign = await FeeAssign.findOne({ _id: feeAssignId, school_id: schoolId });
-  if (!assign) throw Object.assign(new Error('Fee assignment not found'), { statusCode: 404 });
-  if (assign.status === 'paid') throw Object.assign(new Error('Fee already fully paid'), { statusCode: 400 });
+// ─── Collect fee payment (receipts) ───────────────────────────────────────────
+const httpError = (msg, statusCode = 400) => Object.assign(new Error(msg), { statusCode });
 
-  const existing  = await FeeCollect.aggregate([
-    { $match: { fee_assign_id: ObjId(feeAssignId) } },
-    { $group: { _id: null, total: { $sum: '$amount_paid' } } },
+// One gap-free sequence per school per financial year: 2026-27/0001, 0002, ...
+const nextReceiptNo = async (schoolId, date, tz, session) => {
+  const fy  = fiscalYearLabel(date, tz);
+  const doc = await FeeCounter.findOneAndUpdate(
+    { _id: `receipt:${schoolId}:${fy}` },
+    { $inc: { seq: 1 } },
+    { upsert: true, new: true, session }
+  );
+  return { fy_label: fy, seq: doc.seq, receipt_no: formatReceiptNo(fy, doc.seq) };
+};
+
+const OPEN_STATUSES = ['unpaid', 'partial', 'overdue'];
+
+// Everything a student still owes: every open fee of every type, with its balance
+// (net amount minus what was paid), in the order a payment will be applied (oldest due first).
+const loadOpenFees = async (studentId, schoolId, session = null) => {
+  const q = FeeAssign.find({ school_id: schoolId, student_id: studentId, status: { $in: OPEN_STATUSES } })
+    .populate({ path: 'fee_master_id', populate: [{ path: 'fee_type_id', select: 'name' }, { path: 'fee_group_id', select: 'name' }] });
+  if (session) q.session(session);
+  const assigns = await q;
+
+  const ids = assigns.map((a) => a._id);
+  const agg = FeeCollect.aggregate([
+    { $match: { fee_assign_id: { $in: ids } } },
+    { $group: { _id: '$fee_assign_id', total: { $sum: '$amount_paid' } } },
   ]);
-  const alreadyPaid = existing[0]?.total || 0;
-  const netAmount   = assign.amount - (assign.discount || 0) + (assign.fine || 0) + (assign.carry_forward || 0);
-  const balance     = Math.max(0, netAmount - alreadyPaid);
+  if (session) agg.session(session);
+  const paidRows = await agg;
+  const paidByAssign = Object.fromEntries(paidRows.map((r) => [String(r._id), r.total]));
 
-  const amountToPay = Number(paymentData.amount_paid);
-  if (amountToPay > balance) throw Object.assign(new Error(`Amount ₹${amountToPay} exceeds balance ₹${balance}`), { statusCode: 400 });
-  if (amountToPay <= 0)      throw Object.assign(new Error('Amount must be greater than 0'), { statusCode: 400 });
+  const fees = assigns.map((a) => {
+    const net  = round2((a.amount || 0) - (a.discount || 0) + (a.fine || 0) + (a.carry_forward || 0));
+    const paid = round2(paidByAssign[String(a._id)] || 0);
+    return {
+      _id: a._id,
+      head: a.fee_master_id?.fee_type_id?.name || 'Fee',
+      group: a.fee_master_id?.fee_group_id?.name || '',
+      label: a.label || '',
+      status: a.status,
+      due_date: a.due_date || null,
+      created_at: a.created_at,
+      carry_forward: a.carry_forward || 0,
+      fine: a.fine || 0,
+      net, paid,
+      balance: round2(Math.max(0, net - paid)),
+    };
+  }).filter((f) => f.balance > 0);
 
-  const receipt_no = await genReceiptNo(schoolId);
-  // full = one payment clears the fee, final = clears what was left after earlier
-  // instalments, partial = leaves a balance
-  const paymentType = amountToPay >= balance - 0.001 ? (alreadyPaid > 0 ? 'final' : 'full') : 'partial';
+  return { assigns, paidByAssign, fees: orderFeesForAllocation(fees) };
+};
 
-  const collection = await FeeCollect.create({
-    school_id:      schoolId,
-    fee_assign_id:  feeAssignId,
-    amount_paid:    amountToPay,
-    paid_date:      paymentData.paid_date || new Date(),
-    payment_method: paymentData.payment_method || 'cash',
-    transaction_id: paymentData.transaction_id || uuidv4(),
-    receipt_no,
-    note:           paymentData.note,
-    collected_by:   collectedBy,
-    gateway:        paymentData.gateway || 'manual',
-    payment_type:   paymentType,
-    created_by:     collectedBy,
+// What the collection counter shows for a student: one total plus the fees under it
+const getStudentDues = async (studentId, schoolId) => {
+  const sid = castId(studentId, 'student');
+  const student = await Student.findOne({ _id: sid, school_id: schoolId })
+    .populate({ path: 'user_id', select: 'name phone' })
+    .populate({ path: 'class_setup_id', populate: ['class_id', 'section_id'] })
+    .lean();
+  if (!student) throw httpError('Student not found', 404);
+
+  const { fees } = await loadOpenFees(sid, schoolId);
+  return {
+    student: {
+      _id: student._id,
+      name: student.user_id?.name || '',
+      phone: student.user_id?.phone || '',
+      admission_no: student.admission_no || '',
+      roll_number: student.roll_number || '',
+      class_name: student.class_setup_id?.class_id?.name || '',
+      section_name: student.class_setup_id?.section_id?.name || '',
+    },
+    total_pending: round2(fees.reduce((s, f) => s + f.balance, 0)),
+    count: fees.length,
+    fees,
+  };
+};
+
+const saveReceipt = async ({ studentId, lines, lump, payment, method, schoolId, collectedBy, tz, paidAt, session }) => {
+  const student = await Student.findOne({ _id: studentId, school_id: schoolId })
+    .populate({ path: 'user_id', select: 'name' })
+    .populate({ path: 'class_setup_id', populate: ['class_id', 'section_id'] })
+    .populate({ path: 'session_id', select: 'name' })
+    .session(session);
+  if (!student) throw httpError('Student not found', 404);
+
+  // everything the student owes right now (also gives the "dues before this payment" figure)
+  const open       = await loadOpenFees(studentId, schoolId, session);
+  const duesBefore = round2(open.fees.reduce((s, f) => s + f.balance, 0));
+
+  let useLines = lines;
+  let assigns, paidByAssign;
+  if (lump) {
+    // "pay an amount": spread it over the open fees, oldest due date first
+    const alloc = allocateLumpSum({ amount: lump.amount, fees: open.fees });
+    useLines = alloc.lines.map((l) => ({ ...l, up_to_month: monthYearLabel(l.due_date, tz) }));
+    assigns = open.assigns;
+    paidByAssign = open.paidByAssign;
+  } else {
+    // "choose fees": exactly the fees the clerk ticked
+    const ids = (Array.isArray(lines) ? lines : [])
+      .map((l) => l && l.fee_assign_id)
+      .filter((v) => mongoose.isValidObjectId(v))
+      .map(ObjId);
+    assigns = await FeeAssign.find({ _id: { $in: ids }, school_id: schoolId })
+      .populate({ path: 'fee_master_id', populate: { path: 'fee_type_id', select: 'name' } })
+      .session(session);
+    const paidRows = await FeeCollect.aggregate([
+      { $match: { fee_assign_id: { $in: ids } } },
+      { $group: { _id: '$fee_assign_id', total: { $sum: '$amount_paid' } } },
+    ]).session(session);
+    paidByAssign = Object.fromEntries(paidRows.map((r) => [String(r._id), r.total]));
+  }
+
+  const { items, totals } = planReceiptLines({ lines: useLines, assigns, paidByAssign, studentId });
+
+  const { fy_label, seq, receipt_no } = await nextReceiptNo(schoolId, paidAt, tz, session);
+  const receiptId  = new mongoose.Types.ObjectId();
+  const collectIds = items.map(() => new mongoose.Types.ObjectId());
+  const reference  = payment.transaction_id ? String(payment.transaction_id).trim() : '';
+  const txnId      = reference || uuidv4();
+  const cls        = student.class_setup_id;
+
+  const [receipt] = await FeeReceipt.create([{
+    _id: receiptId, school_id: schoolId, receipt_no, fy_label, seq,
+    student_id: student._id,
+    student: {
+      name:         student.user_id?.name || '',
+      admission_no: student.admission_no  || '',
+      roll_number:  student.roll_number   || '',
+      class_name:   cls?.class_id?.name   || '',
+      section_name: cls?.section_id?.name || '',
+      session_name: student.session_id?.name || '',
+    },
+    lines: items.map((it, i) => ({
+      fee_assign_id: it.fee_assign_id, fee_collect_id: collectIds[i],
+      head: it.head, up_to_month: it.up_to_month, note: it.note,
+      due_date: it.due_date, payable: it.payable, paid: it.paid,
+    })),
+    total_payable: totals.total_payable, total_paid: totals.total_paid, total_due: totals.total_due,
+    dues_before: duesBefore, dues_after: round2(Math.max(0, duesBefore - totals.total_paid)),
+    payment_method: method, transaction_id: txnId, note: payment.note,
+    paid_date: paidAt, collected_by: collectedBy, created_by: collectedBy,
+  }], { session });
+
+  // insertMany skips the per-document save hook; statuses are set explicitly just below
+  await FeeCollect.insertMany(items.map((it, i) => ({
+    _id: collectIds[i], school_id: schoolId, fee_assign_id: it.fee_assign_id,
+    amount_paid: it.paid, paid_date: paidAt, payment_method: method,
+    transaction_id: txnId, receipt_no, receipt_id: receiptId, note: payment.note,
+    collected_by: collectedBy, gateway: payment.gateway || 'manual',
+    payment_type: it.payment_type, created_by: collectedBy,
+  })), { session });
+
+  // last_payment_at changes on every payment, so two clerks collecting the same fee at the
+  // same moment conflict; the loser retries and sees the new balance instead of overpaying
+  await FeeAssign.bulkWrite(items.map((it) => ({
+    updateOne: { filter: { _id: it.fee_assign_id }, update: { $set: { status: it.new_status, last_payment_at: paidAt } } },
+  })), { session });
+
+  await Transaction.create([{
+    school_id: schoolId, type: 'income', description: `Fee receipt ${receipt_no}`,
+    amount: totals.total_paid, date: paidAt, reference: receipt_no, category: 'fee', created_by: collectedBy,
+  }], { session });
+
+  return { receipt: receipt.toObject(), receipt_no, totals, items };
+};
+
+// Collects one or more fee heads for ONE student and issues ONE receipt.
+// Receipt number, receipt, payments, fee statuses and the ledger entry are saved in a single
+// transaction, so a failure leaves nothing half-written.
+const collectReceipt = async ({ studentId, lines, lump, payment = {}, schoolId, collectedBy }) => {
+  if (!mongoose.isValidObjectId(studentId)) throw httpError('Invalid student', 400);
+  const method = payment.payment_method || 'cash';
+  if (!PAYMENT_METHOD.includes(method)) {
+    throw httpError(`Payment method must be one of: ${PAYMENT_METHOD.join(', ')}`);
+  }
+
+  const tz     = await getSchoolTz(schoolId);
+  const paidAt = new Date(); // receipts are always dated by the server clock
+
+  // collections and indexes must exist before they are used inside a transaction
+  await Promise.all([FeeReceipt.init(), FeeCounter.init()]);
+
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      result = await saveReceipt({ studentId, lines, lump, payment, method, schoolId, collectedBy, tz, paidAt, session });
+    });
+    return result;
+  } catch (err) {
+    if (/Transaction numbers are only allowed|replica set/i.test(err.message || '')) {
+      throw httpError('Receipts need MongoDB transactions, which require a replica set (MongoDB Atlas has one).', 500);
+    }
+    throw err;
+  } finally {
+    await session.endSession();
+  }
+};
+
+// Single-fee collection (the old Collect popup and online payments). Same numbering and
+// receipt record as the multi-fee path; the response keeps its previous shape.
+const collectFee = async (feeAssignId, paymentData, schoolId, collectedBy) => {
+  if (!mongoose.isValidObjectId(feeAssignId)) throw httpError('Fee assignment not found', 404);
+  const assign = await FeeAssign.findOne({ _id: feeAssignId, school_id: schoolId }).select('student_id');
+  if (!assign) throw httpError('Fee assignment not found', 404);
+
+  const r = await collectReceipt({
+    studentId: assign.student_id,
+    lines: [{ fee_assign_id: feeAssignId, amount: paymentData.amount_paid }],
+    payment: {
+      payment_method: paymentData.payment_method,
+      transaction_id: paymentData.transaction_id,
+      note:           paymentData.note,
+      gateway:        paymentData.gateway,
+    },
+    schoolId, collectedBy,
   });
 
-  // Log transaction
-  await Transaction.create({
-    school_id:   schoolId,
-    type:        'income',
-    description: `Fee collection - ${receipt_no}`,
-    amount:      amountToPay,
-    date:        new Date(),
-    reference:   receipt_no,
-    category:    'fee',
-    created_by:  collectedBy,
+  const item = r.items[0];
+  const [updatedAssign, collection] = await Promise.all([
+    FeeAssign.findById(feeAssignId)
+      .populate({ path: 'student_id', populate: { path: 'user_id', select: 'name email' } })
+      .populate({ path: 'fee_master_id', populate: ['fee_group_id', 'fee_type_id'] }),
+    FeeCollect.findOne({ receipt_id: r.receipt._id }),
+  ]);
+
+  return {
+    collection, assign: updatedAssign,
+    receipt_no: r.receipt_no, receipt_id: r.receipt._id,
+    balance: round2(Math.max(0, item.payable - item.paid)),
+  };
+};
+
+// Staff (fees.collect) can open any receipt of their school; a student only their own.
+// Anything else answers "not found" so receipt ids can't be probed.
+const getReceipt = async (id, schoolId, { staff, userId }) => {
+  if (!mongoose.isValidObjectId(id)) throw httpError('Receipt not found', 404);
+  const receipt = await FeeReceipt.findOne({ _id: id, school_id: schoolId })
+    .populate('collected_by', 'name')
+    .lean();
+  if (!receipt) throw httpError('Receipt not found', 404);
+  if (!staff) {
+    const mine = await Student.exists({ _id: receipt.student_id, user_id: userId });
+    if (!mine) throw httpError('Receipt not found', 404);
+  }
+  return receipt;
+};
+
+// ─── Student picker for the collection counter ────────────────────────────────
+// Search by name, phone, email, admission no or roll no (optionally within a class)
+// and see what each student currently owes.
+const searchFeeStudents = async (schoolId, query) => {
+  const limit = Math.min(Math.max(parseInt(query.limit, 10) || 10, 1), 25);
+  if (!(query.search || '').trim() && !query.class_setup_id) return [];
+
+  const ids      = await resolveStudentIds(schoolId, query);
+  const students = await Student.find({ _id: { $in: ids }, school_id: schoolId })
+    .populate({ path: 'user_id', select: 'name email phone' })
+    .populate({ path: 'class_setup_id', populate: ['class_id', 'section_id'] })
+    .sort({ roll_number: 1, admission_no: 1 })
+    .limit(limit)
+    .lean();
+
+  const sids = students.map((s) => s._id);
+  const pending = sids.length ? await FeeAssign.aggregate([
+    { $match: { school_id: ObjId(schoolId), student_id: { $in: sids }, status: { $in: ['unpaid', 'partial', 'overdue'] } } },
+    { $addFields: { net: { $add: [
+      { $subtract: ['$amount', { $ifNull: ['$discount', 0] }] },
+      { $ifNull: ['$fine', 0] },
+      { $ifNull: ['$carry_forward', 0] },
+    ] } } },
+    { $lookup: { from: FeeCollect.collection.name, localField: '_id', foreignField: 'fee_assign_id', as: 'pays' } },
+    { $addFields: { bal: { $max: [0, { $subtract: ['$net', { $sum: '$pays.amount_paid' }] }] } } },
+    { $match: { bal: { $gt: 0 } } },
+    { $group: { _id: '$student_id', count: { $sum: 1 }, balance: { $sum: '$bal' } } },
+  ]) : [];
+  const byStudent = new Map(pending.map((p) => [String(p._id), p]));
+
+  return students.map((s) => {
+    const p = byStudent.get(String(s._id));
+    return {
+      _id:             s._id,
+      name:            s.user_id?.name  || '',
+      email:           s.user_id?.email || '',
+      phone:           s.user_id?.phone || '',
+      admission_no:    s.admission_no || '',
+      roll_number:     s.roll_number  || '',
+      class_name:      s.class_setup_id?.class_id?.name   || '',
+      section_name:    s.class_setup_id?.section_id?.name || '',
+      pending_count:   p?.count || 0,
+      pending_balance: round2(p?.balance || 0),
+    };
   });
+};
 
-  const updatedAssign = await FeeAssign.findById(feeAssignId)
-    .populate({ path: 'student_id', populate: { path: 'user_id', select: 'name email' } })
-    .populate({ path: 'fee_master_id', populate: ['fee_group_id', 'fee_type_id'] });
-
-  return { collection, assign: updatedAssign, receipt_no, balance: Math.max(0, balance - amountToPay) };
+// ─── Count a print, so every print after the first can be marked DUPLICATE ────
+const markReceiptPrinted = async (id, schoolId, access) => {
+  await getReceipt(id, schoolId, access); // same access rules as viewing (404 if not allowed)
+  return FeeReceipt.findOneAndUpdate(
+    { _id: id, school_id: schoolId },
+    { $inc: { print_count: 1 }, $set: { last_printed_at: new Date() } },
+    { new: true }
+  ).select('print_count last_printed_at').lean();
 };
 
 // ─── Payment history (admin) — date range, method, type, class, search ───────
@@ -650,7 +899,7 @@ module.exports = {
   getTypes,  createType,  updateType,  deleteType,
   getMasters,createMaster,updateMaster,deleteMaster,
   bulkAssign, getAssignments, editAssignment,
-  collectFee, getPayments,
+  collectFee, collectReceipt, getReceipt, searchFeeStudents, getStudentDues, markReceiptPrinted, getPayments,
   getFeeReport, updateOverdue,
   getCollectionReport, getTodaySummary,
   getStudentFees, getStudentPayments,

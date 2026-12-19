@@ -19,6 +19,8 @@ import { fCurrency, fDate, fDateTime } from '@/utils/format'
 import { cn } from '@/utils/cn'
 import { toast } from '@/hooks/useToast'
 import { CollectionReportTab, TodayCollectionCard, PaidViaCell, useDebouncedValue } from './FeeCollectionReports'
+import { CollectReceiptModal } from './CollectReceiptModal'
+import { ReceiptModal } from '@/components/fees/ReceiptModal'
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, PieChart, Pie, Cell
@@ -182,86 +184,6 @@ const FeeMasterForm = ({ initial, onSuccess, onCancel }) => {
   )
 }
 
-// ─── Collect Payment Modal ────────────────────────────────────────────────────
-const CollectPaymentModal = ({ assign, onSuccess, onCancel }) => {
-  const { register, handleSubmit, watch, formState: { errors } } = useForm({
-    defaultValues: { amount_paid: '', payment_method: 'cash', transaction_id: '', note: '' }
-  })
-  const balance = assign?.balance || 0
-  const mutation = useMutation({
-    mutationFn: d => feesAPI.collectFee({ fee_assign_id: assign._id, ...d, amount_paid: Number(d.amount_paid) }),
-    onSuccess: (res) => {
-      toast.success(`Payment collected! Receipt: ${res.data.data?.receipt_no}`)
-      onSuccess?.()
-    },
-    onError: e => toast.error(e.response?.data?.message || 'Failed'),
-  })
-  return (
-    <div className="space-y-4">
-      {/* Student info */}
-      <div className="p-4 rounded-xl bg-muted/50 border border-border">
-        <div className="flex items-center gap-3 mb-3">
-          <Avatar name={assign?.student_id?.user_id?.name || ''} size="sm" />
-          <div>
-            <p className="text-sm font-semibold">{assign?.student_id?.user_id?.name}</p>
-            <p className="text-xs text-muted-foreground">{assign?.fee_master_id?.fee_type_id?.name}</p>
-          </div>
-        </div>
-        <div className="grid grid-cols-3 gap-3 text-center">
-          {[
-            { label: 'Total',   value: fCurrency(assign?.net_amount || assign?.amount),    color: 'text-foreground' },
-            { label: 'Paid',    value: fCurrency(assign?.total_paid || 0),                  color: 'text-emerald-600' },
-            { label: 'Balance', value: fCurrency(balance),                                  color: 'text-red-500' },
-          ].map(s => (
-            <div key={s.label} className="p-2 rounded-lg bg-background border border-border">
-              <p className={cn('text-base font-bold', s.color)}>{s.value}</p>
-              <p className="text-xs text-muted-foreground">{s.label}</p>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <form onSubmit={handleSubmit(d => mutation.mutate(d))} className="space-y-4">
-        <div className="space-y-1.5">
-          <Label>Amount to Pay (₹) *</Label>
-          <Input type="number" min="1" max={balance} placeholder={`Max: ${fCurrency(balance)}`}
-            {...register('amount_paid', { required: true, min: 1, max: balance })} />
-          {errors.amount_paid && <p className="text-xs text-destructive">Enter valid amount (max {fCurrency(balance)})</p>}
-          <div className="flex gap-2 mt-1">
-            <button type="button" onClick={() => {}} className="text-xs text-primary hover:underline">Pay full balance ({fCurrency(balance)})</button>
-          </div>
-        </div>
-        <div className="space-y-1.5">
-          <Label>Payment Method *</Label>
-          <select {...register('payment_method')}
-            className="flex h-9 w-full rounded-lg border border-input bg-background px-3 py-1 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
-            <option value="cash">Cash</option>
-            <option value="upi">UPI</option>
-            <option value="cheque">Cheque</option>
-            <option value="bank_transfer">Bank Transfer</option>
-            <option value="online">Online</option>
-          </select>
-        </div>
-        {watch('payment_method') !== 'cash' && (
-          <div className="space-y-1.5">
-            <Label>Transaction ID / Reference</Label>
-            <Input placeholder="Transaction reference" {...register('transaction_id')} />
-          </div>
-        )}
-        <div className="space-y-1.5">
-          <Label>Note (optional)</Label>
-          <Input placeholder="Any note..." {...register('note')} />
-        </div>
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="outline" onClick={onCancel}>Cancel</Button>
-          <Button type="submit" loading={mutation.isPending}>Collect Payment</Button>
-        </div>
-      </form>
-    </div>
-  )
-}
-
-
 // ─── Edit Fee Assignment Modal ─────────────────────────────────────────────────
 const EditAssignmentModal = ({ assign, onSuccess, onCancel }) => {
   const netAmount = assign?.net_amount || assign?.amount || 0
@@ -348,7 +270,8 @@ const CollectionTab = () => {
   const [classFilter,   setClassFilter]   = useState('')
   const [typeFilter,    setTypeFilter]    = useState('')
   const [statusFilter,  setStatus]        = useState('')
-  const [collecting,    setCollecting]    = useState(null)
+  const [collectFor,    setCollectFor]    = useState(null) // { student, preselect }; student null = start with the student search
+  const [viewReceipt,   setViewReceipt]   = useState(null) // { id, autoPrint }
   const [editingAssign, setEditingAssign] = useState(null)
   const [page,          setPage]          = useState(1)
 
@@ -361,7 +284,7 @@ const CollectionTab = () => {
     queryFn:  () => feesAPI.getTypes({ limit: 100 }).then(r => r.data.data),
   })
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['fee-assigns', page, search, classFilter, typeFilter, statusFilter],
     queryFn:  () => feesAPI.getAssigns({
       page, limit: 15,
@@ -379,13 +302,24 @@ const CollectionTab = () => {
 
   const clearFilters = () => { setSearchText(''); setClassFilter(''); setTypeFilter(''); setStatus(''); setPage(1) }
   const refresh = () => {
-    qc.invalidateQueries(['fee-assigns'])
-    qc.invalidateQueries(['fee-today'])
-    qc.invalidateQueries(['fee-collection-report'])
-    qc.invalidateQueries(['fee-collection-payments'])
+    qc.invalidateQueries({ queryKey: ['fee-assigns'] })
+    qc.invalidateQueries({ queryKey: ['fee-today'] })
+    qc.invalidateQueries({ queryKey: ['fee-collection-report'] })
+    qc.invalidateQueries({ queryKey: ['fee-collection-payments'] })
   }
 
   const selectCls = 'h-9 rounded-lg border border-input bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
+
+  // shape the collect screen expects, built from a populated student on a fee row
+  const toPickStudent = (st) => ({
+    _id: st?._id,
+    name: st?.user_id?.name || '',
+    phone: st?.user_id?.phone || '',
+    admission_no: st?.admission_no || '',
+    roll_number: st?.roll_number || '',
+    class_name: st?.class_setup_id?.class_id?.name || '',
+    section_name: st?.class_setup_id?.section_id?.name || '',
+  })
 
   const columns = [
     { header: 'Student', cell: r => {
@@ -433,10 +367,18 @@ const CollectionTab = () => {
           </Button>
         )}
         {r.status !== 'paid'
-          ? <Button size="sm" onClick={() => setCollecting(r)}>Collect</Button>
-          : <span className="text-xs text-emerald-600 font-medium flex items-center gap-1">
-              <CheckCircle2 className="h-3.5 w-3.5" /> Paid
-            </span>
+          ? <Button size="sm" onClick={() => setCollectFor({ student: toPickStudent(r.student_id), preselect: r._id })}>Collect</Button>
+          : <div className="flex items-center gap-1">
+              <span className="text-xs text-emerald-600 font-medium flex items-center gap-1">
+                <CheckCircle2 className="h-3.5 w-3.5" /> Paid
+              </span>
+              {r.payments?.[0]?.receipt_id && (
+                <Button size="sm" variant="ghost" className="text-xs"
+                  onClick={() => setViewReceipt({ id: r.payments[0].receipt_id, autoPrint: false })}>
+                  Receipt
+                </Button>
+              )}
+            </div>
         }
       </div>
     )},
@@ -466,6 +408,7 @@ const CollectionTab = () => {
           <option value="paid">Paid</option>
           <option value="overdue">Overdue</option>
         </select>
+        <Button size="sm" onClick={() => setCollectFor({ student: null, preselect: null })}>Collect fees</Button>
         {filtersActive && <Button variant="ghost" size="sm" onClick={clearFilters}>Clear filters</Button>}
         <Button variant="outline" size="sm" onClick={() =>
           feesAPI.updateOverdue().then(() => { toast.success('Overdue status updated'); refresh() })
@@ -498,6 +441,16 @@ const CollectionTab = () => {
         </>
       )}
 
+      {isError && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
+          <span>
+            Could not load fees: {error?.response?.data?.message || error?.message || 'unknown error'}
+            {error?.response?.status ? ` (error ${error.response.status})` : ''}. The list below may be out of date.
+          </span>
+          <Button size="sm" variant="outline" onClick={() => refetch()}>Try again</Button>
+        </div>
+      )}
+
       <Card><CardContent className="pt-5">
         <DataTable
           columns={columns}
@@ -514,14 +467,17 @@ const CollectionTab = () => {
         />
       </CardContent></Card>
 
-      {/* Collect Payment Modal */}
-      <Modal open={!!collecting} onClose={() => setCollecting(null)} title="Collect Payment" size="md">
-        {collecting && <CollectPaymentModal
-          assign={collecting}
-          onSuccess={() => { setCollecting(null); refresh() }}
-          onCancel={() => setCollecting(null)}
-        />}
-      </Modal>
+      {/* Collect fees: several fee heads, one receipt */}
+      <CollectReceiptModal
+        open={!!collectFor}
+        student={collectFor?.student || null}
+        preselect={collectFor?.preselect || null}
+        onClose={() => setCollectFor(null)}
+        onSaved={(receipt, autoPrint) => { setCollectFor(null); refresh(); setViewReceipt({ id: receipt._id, autoPrint }) }}
+      />
+
+      {/* Receipt: print / reprint */}
+      <ReceiptModal receiptId={viewReceipt?.id} autoPrint={!!viewReceipt?.autoPrint} onClose={() => setViewReceipt(null)} />
 
       {/* Edit Assignment Modal */}
       <Modal open={!!editingAssign} onClose={() => setEditingAssign(null)} title="Edit Fee Assignment" size="md">
@@ -742,7 +698,7 @@ const GenerateInstallmentModal = ({ onSuccess, onCancel }) => {
       })
     },
     onSuccess: (r) => {
-      toast.success(`Installment fee generated for ${r.data.data?.assigned} students!`)
+      toast.success(r.data?.message || `Installment fee generated for ${r.data.data?.assigned} students!`)
       onSuccess?.()
     },
     onError: e => toast.error(e.response?.data?.message || 'Failed'),
@@ -853,7 +809,7 @@ export const FeesPage = () => {
     },
     onSuccess: () => {
       toast.success('Deleted')
-      qc.invalidateQueries(['fee-groups','fee-types','fee-masters'])
+      qc.invalidateQueries({ queryKey: ['fee-groups','fee-types','fee-masters'] })
       setDeleting(null)
     },
     onError: e => toast.error(e.response?.data?.message || 'Failed'),
@@ -861,7 +817,7 @@ export const FeesPage = () => {
 
   const bulkAssignMutation = useMutation({
     mutationFn: id => feesAPI.bulkAssign({ fee_master_id: id }),
-    onSuccess: r => toast.success(`Fee assigned to ${r.data.data?.assigned} students`),
+    onSuccess: r => toast.success(r.data?.message || `Fee assigned to ${r.data.data?.assigned} students`),
     onError:   e  => toast.error(e.response?.data?.message || 'Failed'),
   })
 
@@ -996,16 +952,16 @@ export const FeesPage = () => {
       {/* Create/Edit Modal */}
       <Modal open={showForm} onClose={() => { setShowForm(false); setEditing(null) }}
         title={editing ? `Edit ${getTitle().slice(0,-1)}` : `Add ${getTitle().slice(0,-1)}`} size="md">
-        {tab === 0 && <FeeGroupForm  initial={editing} onSuccess={() => { setShowForm(false); setEditing(null); qc.invalidateQueries(['fee-groups'])  }} onCancel={() => { setShowForm(false); setEditing(null) }} />}
-        {tab === 1 && <FeeTypeForm   initial={editing} onSuccess={() => { setShowForm(false); setEditing(null); qc.invalidateQueries(['fee-types'])   }} onCancel={() => { setShowForm(false); setEditing(null) }} />}
-        {tab === 2 && <FeeMasterForm initial={editing} onSuccess={() => { setShowForm(false); setEditing(null); qc.invalidateQueries(['fee-masters']) }} onCancel={() => { setShowForm(false); setEditing(null) }} />}
+        {tab === 0 && <FeeGroupForm  initial={editing} onSuccess={() => { setShowForm(false); setEditing(null); qc.invalidateQueries({ queryKey: ['fee-groups'] })  }} onCancel={() => { setShowForm(false); setEditing(null) }} />}
+        {tab === 1 && <FeeTypeForm   initial={editing} onSuccess={() => { setShowForm(false); setEditing(null); qc.invalidateQueries({ queryKey: ['fee-types'] })   }} onCancel={() => { setShowForm(false); setEditing(null) }} />}
+        {tab === 2 && <FeeMasterForm initial={editing} onSuccess={() => { setShowForm(false); setEditing(null); qc.invalidateQueries({ queryKey: ['fee-masters'] }) }} onCancel={() => { setShowForm(false); setEditing(null) }} />}
       </Modal>
 
       {/* Generate Installment Modal */}
       <Modal open={showInstallment} onClose={() => setInstallment(false)}
         title="Generate Installment Fee" description="Create a partial fee for the whole class" size="md">
         <GenerateInstallmentModal
-          onSuccess={() => { setInstallment(false); qc.invalidateQueries(['fee-assigns']) }}
+          onSuccess={() => { setInstallment(false); qc.invalidateQueries({ queryKey: ['fee-assigns'] }) }}
           onCancel={() => setInstallment(false)}
         />
       </Modal>

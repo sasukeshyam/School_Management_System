@@ -30,6 +30,11 @@ router.put   ('/assigns/:id',     permissionGuard('fees.edit'),   ctrl.editAssig
 
 // ─── Fee Collection ───────────────────────────────────────────────────────────
 router.post  ('/collect',        permissionGuard('fees.collect'),ctrl.collectFee)
+router.post  ('/receipts',       permissionGuard('fees.collect'), ctrl.collectMulti)
+router.get   ('/receipts/:id',   ctrl.getReceipt)
+router.post  ('/receipts/:id/printed', ctrl.receiptPrinted)
+router.get   ('/find-students',  permissionGuard('fees.collect'), ctrl.findStudents)
+router.get   ('/dues/:studentId', permissionGuard('fees.collect'), ctrl.studentDues)
 router.get   ('/payments',       permissionGuard('fees.collect'),   ctrl.getPayments)
 
 // ─── Reports ──────────────────────────────────────────────────────────────────

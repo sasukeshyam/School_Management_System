@@ -26,7 +26,7 @@ export const SchoolProfileTab = () => {
 
   const save = useMutation({
     mutationFn: (d) => api.put('/schools/me', d),
-    onSuccess: () => { toast.success('School profile saved'); qc.invalidateQueries(['school-profile']) },
+    onSuccess: () => { toast.success('School profile saved'); qc.invalidateQueries({ queryKey: ['school-profile'] }) },
     onError:   (e) => toast.error(e.response?.data?.message || 'Could not save'),
   })
 
@@ -42,7 +42,7 @@ export const SchoolProfileTab = () => {
       form.append('logo', file)
       await api.post('/schools/me/logo', form, { headers: { 'Content-Type': 'multipart/form-data' } })
       toast.success('Logo updated')
-      qc.invalidateQueries(['school-profile'])
+      qc.invalidateQueries({ queryKey: ['school-profile'] })
     } catch (err) {
       toast.error(err.response?.data?.message || 'Logo upload failed')
     } finally {
@@ -55,7 +55,7 @@ export const SchoolProfileTab = () => {
     try {
       await api.delete('/schools/me/logo')
       toast.success('Logo removed')
-      qc.invalidateQueries(['school-profile'])
+      qc.invalidateQueries({ queryKey: ['school-profile'] })
     } catch (err) {
       toast.error(err.response?.data?.message || 'Could not remove the logo')
     } finally {
