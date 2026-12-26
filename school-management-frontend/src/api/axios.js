@@ -1,18 +1,12 @@
 import axios from 'axios'
 import { useAuthStore } from '@/store/authStore'
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5001'
+// VITE_API_URL is the backend address without /api/v1 (empty in development when a dev proxy is used)
+const BASE = `${import.meta.env.VITE_API_URL || ''}/api/v1`
 
 const api = axios.create({
-  baseURL:        `${API_URL}/api/v1`,  // ← must have /api/v1
-  withCredentials: true,
-  headers:        { 'Content-Type': 'application/json' },
-})
-
-// Separate axios instance for refresh
-const refreshApi = axios.create({
-  baseURL: `${API_URL}/api/v1`,
-  withCredentials: true,
+  baseURL: BASE,
+  headers: { 'Content-Type': 'application/json' },
 })
 
 // Attach access token
@@ -22,50 +16,44 @@ api.interceptors.request.use((config) => {
   return config
 })
 
-// Auto-refresh on 401
-let isRefreshing = false
-let failedQueue  = []
-
-const processQueue = (error, token = null) => {
-  failedQueue.forEach((p) => (error ? p.reject(error) : p.resolve(token)))
-  failedQueue = []
+// Gets a new access token. The refresh token is kept by this tab (or by the shared "keep me signed in"
+// session) and is replaced by a new one each time it is used.
+const refreshSession = async () => {
+  // another tab sharing a "keep me signed in" session may already have rotated it: read the latest
+  await useAuthStore.persist.rehydrate()
+  const { refreshToken } = useAuthStore.getState()
+  if (!refreshToken) throw new Error('No refresh token')
+  const { data } = await axios.post(`${BASE}/auth/refresh`, { refresh_token: refreshToken })
+  const { access_token, refresh_token } = data.data
+  useAuthStore.getState().setTokens({ access_token, refresh_token })
+  return access_token
 }
+
+// Sign-in and refresh calls must never trigger a refresh themselves
+const isAuthCall = (config) => ['/auth/login', '/auth/master-login', '/auth/refresh'].some((p) => (config?.url || '').includes(p))
+
+let refreshPromise = null // every request that fails at the same moment shares ONE refresh
 
 api.interceptors.response.use(
   (res) => res,
   async (error) => {
     const original = error.config
-    if (error.response?.status === 401 && !original._retry) {
-      if (isRefreshing) {
-        return new Promise((resolve, reject) => {
-          failedQueue.push({ resolve, reject })
-        }).then((token) => {
-          original.headers.Authorization = `Bearer ${token}`
-          return api(original)
-        })
-      }
-      original._retry = true
-      isRefreshing    = true
-      try {
-        // const { data } = await axios.post('/api/v1/auth/refresh', {}, { withCredentials: true })
-        const { data } = await refreshApi.post('/auth/refresh')
-        const newToken = data.data.access_token
-        useAuthStore.getState().setAccessToken(newToken)
-        processQueue(null, newToken)
-        original.headers.Authorization = `Bearer ${newToken}`
-        return api(original)
-      } catch (err) {
-        processQueue(err, null)
-        useAuthStore.getState().logout()
-        // Redirect to correct login page based on role
-        const roles = useAuthStore.getState().roles
-        window.location.href = roles.includes('master') ? '/master' : '/login'
-        return Promise.reject(err)
-      } finally {
-        isRefreshing = false
-      }
+    if (error.response?.status !== 401 || !original || original._retry || isAuthCall(original)) {
+      return Promise.reject(error)
     }
-    return Promise.reject(error)
+    original._retry = true
+    try {
+      refreshPromise = refreshPromise || refreshSession().finally(() => { refreshPromise = null })
+      const token = await refreshPromise
+      original.headers.Authorization = `Bearer ${token}`
+      return api(original)
+    } catch (err) {
+      // the session is over: go to the right login page (read the roles BEFORE clearing them)
+      const roles = useAuthStore.getState().roles
+      useAuthStore.getState().logout()
+      window.location.href = roles.includes('master') ? '/master' : '/login'
+      return Promise.reject(err)
+    }
   }
 )
 

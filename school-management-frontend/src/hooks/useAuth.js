@@ -10,21 +10,23 @@ export const useLogin = () => {
 
   return useMutation({
     mutationFn: authAPI.login,
-    onSuccess: ({ data }) => {
-      setAuth(data.data)
+    onSuccess: ({ data }, variables) => {
+      setAuth({ ...data.data, keep_signed_in: !!variables?.keep_signed_in })
       const roles = data.data.roles || []
       toast.success('Welcome back!')
-      
 
-      // Navigate based on role from API response directly (store may not be updated yet)
+      // Student / Parent → student portal
       if (roles.includes('student') || roles.includes('parent')) {
         navigate('/student', { replace: true })
-      } else {
-        navigate('/dashboard', { replace: true })
+        return
       }
+
+      // Everyone else (super_admin, admin, teacher, accountant, librarian)
+      // → school dashboard
+      navigate('/dashboard', { replace: true })
     },
     onError: (err) => {
-      toast.error(err.response?.data?.message || 'Login failed')
+      toast.error(err.response?.data?.message || 'Login failed. Check school ID, email or admission number, and password.')
     },
   })
 }
@@ -32,7 +34,6 @@ export const useLogin = () => {
 export const useLogout = () => {
   const logout   = useAuthStore(s => s.logout)
   const navigate = useNavigate()
-
   return useMutation({
     mutationFn: authAPI.logout,
     onSettled: () => {
@@ -50,10 +51,3 @@ export const useMe = () => {
     enabled:  !!token,
   })
 }
-
-export const useChangePassword = () =>
-  useMutation({
-    mutationFn: authAPI.changePassword,
-    onSuccess:  () => toast.success('Password changed successfully'),
-    onError:    (err) => toast.error(err.response?.data?.message || 'Failed to change password'),
-  })

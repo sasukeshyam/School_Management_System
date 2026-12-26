@@ -108,7 +108,7 @@ const loginPaths = ['/api/v1/auth/login', '/api/v1/auth/master-login'];
 app.use(loginPaths, rateLimit({
   windowMs: 15 * 60 * 1000,
   max: parseInt(process.env.AUTH_RATE_LIMIT_MAX) || 20,
-  keyGenerator: (req) => `${req.ip}|${String(req.body?.email || '').toLowerCase()}`,
+  keyGenerator: (req) => `${req.ip}|${String(req.body?.identifier || req.body?.email || '').toLowerCase()}`,
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: 'Too many login attempts for this account, please try again in a few minutes.' },

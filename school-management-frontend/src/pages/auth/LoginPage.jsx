@@ -10,8 +10,9 @@ import { cn } from '@/utils/cn'
 
 const schema = z.object({
   school_id: z.string().min(1, 'School ID is required'),
-  email:     z.string().email('Enter a valid email'),
+  identifier: z.string().trim().min(1, 'Enter your email or admission number'),
   password:  z.string().min(6, 'Password must be at least 6 characters'),
+  keep_signed_in: z.boolean().optional(),
 })
 
 export const LoginPage = () => {
@@ -83,15 +84,15 @@ export const LoginPage = () => {
             </div>
 
             <div className="space-y-1.5">
-              <Label htmlFor="email">Email address</Label>
+              <Label htmlFor="identifier">Email or admission number</Label>
               <Input
-                id="email"
-                type="email"
-                placeholder="you@school.com"
-                {...register('email')}
-                className={cn(errors.email && 'border-destructive')}
+                id="identifier"
+                autoComplete="username"
+                placeholder="you@school.com or ADM-2026-0001"
+                {...register('identifier')}
+                className={cn(errors.identifier && 'border-destructive')}
               />
-              {errors.email && <p className="text-xs text-destructive">{errors.email.message}</p>}
+              {errors.identifier && <p className="text-xs text-destructive">{errors.identifier.message}</p>}
             </div>
 
             <div className="space-y-1.5">
@@ -114,6 +115,14 @@ export const LoginPage = () => {
               </div>
               {errors.password && <p className="text-xs text-destructive">{errors.password.message}</p>}
             </div>
+
+            <label className="flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5" {...register('keep_signed_in')} />
+              <span>
+                Keep me signed in
+                <span className="block text-xs text-muted-foreground">Stays signed in after you close the browser. Leave it off on shared computers.</span>
+              </span>
+            </label>
 
             <Button type="submit" className="w-full" loading={isPending} size="lg">
               Sign in

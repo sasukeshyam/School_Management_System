@@ -57,6 +57,16 @@ router.delete('/avatar/remove', async (req, res, next) => {
 });
 
 // ─── Standard CRUD — /:id must come AFTER specific routes ────────────────────
+// Admin: sign a user out of every device
+router.post('/:id/force-logout', permissionGuard('users.edit'), async (req, res, next) => {
+  try {
+    const target = await User.findOne({ _id: req.params.id, school_id: req.schoolId }).select('_id');
+    if (!target) return sendError(res, 'User not found', 404);
+    const n = await require('../services/sessionService').revokeAllForUser(target._id, `signed out by ${req.user.email}`);
+    sendSuccess(res, { revoked: n }, `Signed out of ${n} session${n === 1 ? '' : 's'}`);
+  } catch (err) { next(err); }
+});
+
 router.get   ('/',    permissionGuard('users.view'),   ctrl.getAll);
 router.post  ('/',    permissionGuard('users.create'), ctrl.create);
 router.get   ('/:id', permissionGuard('users.view'),   ctrl.getById);
